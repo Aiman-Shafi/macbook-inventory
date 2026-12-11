@@ -1,10 +1,15 @@
 'use client';
 
 import { useChat } from '@ai-sdk/react';
-import { DefaultChatTransport } from 'ai';
+import { DefaultChatTransport, type UIMessage } from 'ai';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, Loader2, Plus, RotateCcw, Send, Sparkles, Undo2, X } from 'lucide-react';
+import { ArrowRight, Check, Loader2, Plus, RotateCcw, Send, Sparkles, Trash2, Undo2, X } from 'lucide-react';
+
+// Chat history + confirmation-card state are kept only on this device, so the
+// conversation survives a reload/navigation without needing a server-side store.
+const STORAGE_KEY = 'macintake:assistant-chat:v1';
+const MAX_STORED_MESSAGES = 80;
 
 interface ConfirmationPayload {
   status: 'confirmation_required';
@@ -124,7 +129,7 @@ function SerialCard({ data }: { data: SerialPayload }) {
 }
 
 export default function AssistantPage() {
-  const { messages, sendMessage, status, error, regenerate } = useChat({
+  const { messages, sendMessage, status, error, regenerate, setMessages } = useChat({
     transport: new DefaultChatTransport({ api: '/api/assistant/chat' }),
   });
   const [input, setInput] = useState('');
@@ -136,6 +141,7 @@ export default function AssistantPage() {
     setInput('');
   };
   const [actions, setActions] = useState<Record<string, ActionState>>({});
+  const [loadedFromStorage, setLoadedFromStorage] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const busy = status === 'submitted' || status === 'streaming';
@@ -144,7 +150,51 @@ export default function AssistantPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, status]);
 
+  // Restore the saved chat once, after mount (reading localStorage during the
+  // initial render would mismatch the server-rendered empty state).
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw) as { messages?: UIMessage[]; actions?: Record<string, ActionState> };
+        if (saved.messages?.length) setMessages(saved.messages);
+        if (saved.actions) setActions(saved.actions);
+      }
+    } catch {
+      // corrupt or blocked storage — start with an empty chat
+    }
+    setLoadedFromStorage(true);
+  }, [setMessages]);
+
+  // Save after every change, once the initial restore above has run (otherwise
+  // this would fire first with the empty initial state and overwrite the save)
+  useEffect(() => {
+    if (!loadedFromStorage) return;
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ messages: messages.slice(-MAX_STORED_MESSAGES), actions }),
+      );
+    } catch {
+      // storage full/unavailable — chat still works, it just won't persist
+    }
+  }, [loadedFromStorage, messages, actions]);
+
   const setAction = (id: string, s: ActionState) => setActions((a) => ({ ...a, [id]: s }));
+
+  const clearChat = () => {
+    if (messages.length === 0) return;
+    if (!window.confirm('Clear this chat? Nothing already confirmed is undone — this only clears what is shown here.')) {
+      return;
+    }
+    setMessages([]);
+    setActions({});
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  };
 
   const confirm = async (p: ConfirmationPayload) => {
     setAction(p.actionId, { state: 'working' });
@@ -268,12 +318,24 @@ export default function AssistantPage() {
           <h1 className="text-xl font-bold text-slate-900">Assistant</h1>
           <p className="text-xs text-slate-500">Ask about sales and stock. Changes always ask you to confirm.</p>
         </div>
-        <Link
-          href="/intake"
-          className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800"
-        >
-          <Plus className="h-3.5 w-3.5" /> Add with camera
-        </Link>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={clearChat}
+              aria-label="Clear chat"
+              className="rounded-xl border border-slate-300 bg-white p-2 text-slate-500"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <Link
+            href="/intake"
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800"
+          >
+            <Plus className="h-3.5 w-3.5" /> Add with camera
+          </Link>
+        </div>
       </div>
 
       <div className="flex-1 space-y-3 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-3.5">

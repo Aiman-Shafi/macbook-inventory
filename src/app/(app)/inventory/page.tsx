@@ -1,8 +1,22 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
-import { Camera, ChevronRight, Laptop, PackageCheck, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Archive,
+  Camera,
+  ChevronRight,
+  Laptop,
+  MoreVertical,
+  PackageCheck,
+  PauseCircle,
+  Plus,
+  RotateCcw,
+  Search,
+  ShoppingBag,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import { formatBDT } from '@/lib/format/currency';
 import { buildListingTitle } from '@/lib/listings/template-builder';
 import type { UnitRecord } from '@/types/inventory';
@@ -19,12 +33,21 @@ const STATUS_BADGE: Record<string, string> = {
   archived: 'bg-slate-100 text-slate-400',
 };
 
-// Stock only lists what customers can buy: drafts live in Intake, sold units in Sales
+// Drafts/ready units live in Intake, not here. "Sold" is included so a sale can be
+// looked up without leaving Stock, even though the day-to-day view is what's for sale.
 const STATUS_CHIPS: { value: string; label: string }[] = [
   { value: 'published,reserved', label: 'For sale' },
   { value: 'published', label: 'Available' },
   { value: 'reserved', label: 'On hold' },
+  { value: 'sold', label: 'Sold' },
 ];
+
+const SALE_CHANNELS = [
+  ['walk_in', 'Walk-in'],
+  ['website', 'Website'],
+  ['facebook', 'Facebook'],
+] as const;
+const PAYMENT_METHODS = ['Cash', 'bKash', 'Card'];
 
 const CHIPS = ['M1', 'M1 Pro', 'M2', 'M2 Pro', 'M3', 'M3 Pro', 'M4', 'M4 Pro', 'Intel'];
 const RAMS = [8, 16, 18, 24, 32, 36, 48, 64];
@@ -67,29 +90,104 @@ export default function InventoryPage() {
   const [loading, setLoading] = useState(true);
   const [showFilters, setShowFilters] = useState(false);
 
+  // Row actions: a per-row "⋮" menu for status changes, and a sheet for recording a sale
+  const [menuForId, setMenuForId] = useState<string | null>(null);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [rowError, setRowError] = useState<string | null>(null);
+  const [saleUnit, setSaleUnit] = useState<InventoryRow | null>(null);
+  const [soldPrice, setSoldPrice] = useState('');
+  const [channel, setChannel] = useState<(typeof SALE_CHANNELS)[number][0]>('walk_in');
+  const [paymentMethod, setPaymentMethod] = useState('Cash');
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [saleSaving, setSaleSaving] = useState(false);
+  const [saleError, setSaleError] = useState<string | null>(null);
+
   const activeFilterCount = [chip, ram, minDays].filter(Boolean).length;
 
-  useEffect(() => {
+  const fetchUnits = useCallback(() => {
     const params = new URLSearchParams();
     if (q) params.set('q', q);
     if (status) params.set('status', status);
     if (chip) params.set('chip', chip);
     if (ram) params.set('ram', ram);
     if (minDays) params.set('minDays', minDays);
-
-    const timer = setTimeout(() => {
-      setLoading(true);
-      fetch(`/api/inventory?${params.toString()}`)
-        .then((r) => r.json())
-        .then((d) => {
-          setUnits(d.units ?? []);
-          setLoading(false);
-        })
-        .catch(() => setLoading(false));
-    }, 180);
-
-    return () => clearTimeout(timer);
+    setLoading(true);
+    return fetch(`/api/inventory?${params.toString()}`)
+      .then((r) => r.json())
+      .then((d) => {
+        setUnits(d.units ?? []);
+        setLoading(false);
+      })
+      .catch(() => setLoading(false));
   }, [q, status, chip, ram, minDays]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void fetchUnits();
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [fetchUnits]);
+
+  const changeStatus = async (id: string, newStatus: string, extra?: Record<string, unknown>) => {
+    setMenuForId(null);
+    setRowBusyId(id);
+    setRowError(null);
+    const res = await fetch(`/api/units/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: newStatus, ...extra }),
+    });
+    const data = await res.json().catch(() => ({}));
+    setRowBusyId(null);
+    if (!res.ok) {
+      setRowError(data.error || 'Could not update status');
+      return;
+    }
+    await fetchUnits();
+  };
+
+  const openSaleSheet = (u: InventoryRow) => {
+    setMenuForId(null);
+    setSaleUnit(u);
+    setSoldPrice(String(u.discount_price || u.selling_price || ''));
+    setChannel('walk_in');
+    setPaymentMethod('Cash');
+    setCustomerName('');
+    setCustomerPhone('');
+    setSaleError(null);
+  };
+
+  const recordSale = async () => {
+    if (!saleUnit) return;
+    const price = Number(soldPrice);
+    if (!price || price <= 0) {
+      setSaleError('Enter a sold price');
+      return;
+    }
+    setSaleSaving(true);
+    setSaleError(null);
+    const res = await fetch('/api/sales', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        unit_id: saleUnit.id,
+        sold_price: price,
+        channel,
+        payment_method: paymentMethod,
+        customer_name: customerName.trim() || null,
+        customer_phone: customerPhone.trim() || null,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    setSaleSaving(false);
+    if (!res.ok) {
+      setSaleError(data.error || 'Could not record the sale');
+      return;
+    }
+    setSaleUnit(null);
+    await fetchUnits();
+  };
 
   return (
     <div className="space-y-3">
@@ -179,6 +277,15 @@ export default function InventoryPage() {
         </div>
       )}
 
+      {rowError && (
+        <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <span>{rowError}</span>
+          <button type="button" onClick={() => setRowError(null)} aria-label="Dismiss" className="shrink-0 p-0.5">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Results: thumbnail rows (Shopify Products on Mobbin) */}
       {loading ? (
         <ul className="divide-y divide-slate-100 overflow-hidden rounded-2xl bg-white">
@@ -219,11 +326,13 @@ export default function InventoryPage() {
               u.unit_photos?.find((p) => p.is_cover && p.display_path) ??
               u.unit_photos?.find((p) => p.kind === 'product' && p.display_path);
             const price = u.discount_price || u.selling_price;
+            const canAct = u.status === 'published' || u.status === 'reserved';
+            const rowBusy = rowBusyId === u.id;
             return (
-              <li key={u.id}>
+              <li key={u.id} className="relative flex items-center gap-1 p-3">
                 <Link
                   href={`/units/${u.id}`}
-                  className="flex items-center gap-3 p-3 active:bg-slate-50"
+                  className="flex min-w-0 flex-1 items-center gap-3 active:opacity-70"
                 >
                   <Thumb src={cover?.display_path} />
                   <div className="min-w-0 flex-1">
@@ -264,8 +373,70 @@ export default function InventoryPage() {
                       <span className="text-[11px] text-slate-400">No price</span>
                     )}
                   </div>
-                  <ChevronRight className="h-4 w-4 shrink-0 text-slate-300" />
                 </Link>
+
+                {canAct ? (
+                  <button
+                    type="button"
+                    disabled={rowBusy}
+                    onClick={() => setMenuForId(menuForId === u.id ? null : u.id)}
+                    aria-label="Actions"
+                    aria-expanded={menuForId === u.id}
+                    className="shrink-0 rounded-lg p-2 text-slate-400 active:bg-slate-100 disabled:opacity-50"
+                  >
+                    <MoreVertical className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <ChevronRight className="h-4 w-4 shrink-0 text-slate-300" />
+                )}
+
+                {menuForId === u.id && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label="Close menu"
+                      className="fixed inset-0 z-30 cursor-default"
+                      onClick={() => setMenuForId(null)}
+                    />
+                    <div className="absolute right-2 top-full z-40 w-56 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
+                      <button
+                        type="button"
+                        onClick={() => openSaleSheet(u)}
+                        className="flex w-full items-center gap-2.5 px-4 py-3 text-left active:bg-slate-50"
+                      >
+                        <ShoppingBag className="h-4 w-4 shrink-0 text-violet-600" />
+                        <span className="text-sm font-medium text-slate-900">Mark sold</span>
+                      </button>
+                      {u.status === 'published' ? (
+                        <button
+                          type="button"
+                          onClick={() => changeStatus(u.id, 'reserved', { reserve_days: 2 })}
+                          className="flex w-full items-center gap-2.5 border-t border-slate-100 px-4 py-3 text-left active:bg-slate-50"
+                        >
+                          <PauseCircle className="h-4 w-4 shrink-0 text-amber-600" />
+                          <span className="text-sm font-medium text-slate-900">Put on hold</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => changeStatus(u.id, u.pre_reserve_status || 'published')}
+                          className="flex w-full items-center gap-2.5 border-t border-slate-100 px-4 py-3 text-left active:bg-slate-50"
+                        >
+                          <RotateCcw className="h-4 w-4 shrink-0 text-sky-600" />
+                          <span className="text-sm font-medium text-slate-900">Back for sale</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => changeStatus(u.id, 'archived')}
+                        className="flex w-full items-center gap-2.5 border-t border-slate-100 px-4 py-3 text-left text-rose-700 active:bg-rose-50"
+                      >
+                        <Archive className="h-4 w-4 shrink-0" />
+                        <span className="text-sm font-medium">Archive</span>
+                      </button>
+                    </div>
+                  </>
+                )}
               </li>
             );
           })}
@@ -331,6 +502,122 @@ export default function InventoryPage() {
               className="w-full rounded-xl bg-slate-900 py-3.5 text-sm font-semibold text-white"
             >
               Show {units.length} unit{units.length === 1 ? '' : 's'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Record sale sheet */}
+      {saleUnit && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 sm:items-center"
+          onClick={() => !saleSaving && setSaleUnit(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Record sale"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full space-y-3.5 rounded-t-3xl bg-white px-5 pb-8 pt-2.5 sm:max-w-md sm:rounded-3xl"
+          >
+            <div className="mx-auto h-1.5 w-10 rounded-full bg-slate-300 sm:hidden" />
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-lg font-bold text-slate-900">Record sale</h2>
+                <p className="truncate text-xs text-slate-500">
+                  {saleUnit.model_family ? buildListingTitle(saleUnit) : 'Specs pending'} · {saleUnit.internal_code}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaleUnit(null)}
+                aria-label="Close"
+                className="shrink-0 rounded-lg p-1.5 text-slate-400"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {saleError && (
+              <div className="rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-800">{saleError}</div>
+            )}
+
+            <label className="block space-y-1 text-sm">
+              <span className="text-xs font-medium text-slate-600">Sold for (BDT)</span>
+              <input
+                type="number"
+                inputMode="numeric"
+                value={soldPrice}
+                onChange={(e) => setSoldPrice(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-base font-semibold"
+              />
+            </label>
+
+            <div className="space-y-1">
+              <span className="text-xs font-medium text-slate-600">Where</span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {SALE_CHANNELS.map(([v, l]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setChannel(v)}
+                    className={`rounded-xl py-2 text-xs font-semibold ${
+                      channel === v ? 'bg-slate-900 text-white' : 'border border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    {l}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <span className="text-xs font-medium text-slate-600">Payment</span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {PAYMENT_METHODS.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setPaymentMethod(m)}
+                    className={`rounded-xl py-2 text-xs font-semibold ${
+                      paymentMethod === m ? 'bg-slate-900 text-white' : 'border border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <details className="text-sm">
+              <summary className="cursor-pointer text-xs font-medium text-sky-700">
+                + Customer details (optional)
+              </summary>
+              <div className="mt-2 space-y-2">
+                <input
+                  type="text"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Name"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2"
+                />
+                <input
+                  type="tel"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  placeholder="Phone"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2"
+                />
+              </div>
+            </details>
+
+            <button
+              type="button"
+              disabled={saleSaving || !soldPrice || Number(soldPrice) <= 0}
+              onClick={recordSale}
+              className="w-full rounded-xl bg-slate-900 py-3.5 text-sm font-semibold text-white disabled:opacity-50"
+            >
+              {saleSaving ? 'Saving…' : `Confirm sale · ${formatBDT(Number(soldPrice) || 0)}`}
             </button>
           </div>
         </div>
